@@ -75,6 +75,7 @@ const colors = {
     "Intestin Grele-r": 0xFF7043,
 
     // 🔥 FEU MINISTRE
+    "Maître Coeur": 0xAD1457,
     "Péricarde": 0x880E4F,
     "Péricarde-r": 0xC2185B,
     "Triple Réchauffeur": 0xE65100,
@@ -185,8 +186,10 @@ function init() {
     container.appendChild(renderer.domElement);
 
     window.addEventListener('resize', onWindowResize);
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('click', onMouseClick);
+    // Clic sur le canvas uniquement ; on mémorise le point d'appui pour ignorer
+    // les glissements (rotation de la caméra) qui ne doivent pas sélectionner un point.
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
   
 }
 
@@ -198,32 +201,76 @@ function onWindowResize() {
     renderer.setSize(window.innerWidth, window.innerHeight);
 }
 
-function onMouseMove(event) {
-    mouse.x = (event.clientX/window.innerWidth)*2-1;
-    mouse.y = -(event.clientY/window.innerHeight)*2+1;
+var pointerDown = null;
+
+function onPointerDown(event) {
+    pointerDown = { x: event.clientX, y: event.clientY };
 }
-/*===== display Label with MouseClick =====*/
-function onMouseClick(event) {
+
+function onPointerUp(event) {
+    if (!pointerDown) return;
+    const dx = event.clientX - pointerDown.x;
+    const dy = event.clientY - pointerDown.y;
+    pointerDown = null;
+    if (dx*dx + dy*dy > 25) return;          // glissement > 5 px = rotation/pan, pas un clic
+    pickPoint(event);
+}
+
+/* ================= SELECTION ================= */
+
+// "p1-r" et "p1" désignent le même point (côté gauche / droit) → même clé "p1"
+function baseName(name) {
+    return String(name).replace(/-r$/, '').toLowerCase();
+}
+
+var selectedMeshes = [];
+var selectedBase = null;
+var moveAnimId = null;
+
+function clearSelection() {
+    selectedMeshes.forEach(m => m.material.color.setHex(m.originalColor));
+    selectedMeshes = [];
+    lastSelectedPoint = null;
+    selectedBase = null;
+}
+
+// Sélectionne un point ET son symétrique, met à jour le libellé et centre la caméra.
+function selectBase(base, preferred, title) {
+    const twins = clickableObjects.filter(o => baseName(o.name) === base);
+    if (!twins.length) return null;
+
+    clearSelection();
+    twins.forEach(m => m.material.color.setHex(0xffff00));
+    selectedMeshes = twins;
+    selectedBase = base;
+
+    // Point sur lequel centrer la caméra : celui cliqué, sinon le plus proche de la caméra
+    if (!preferred) {
+        preferred = twins.reduce((best, m) =>
+            m.position.distanceTo(camera.position) < best.position.distanceTo(camera.position) ? m : best);
+    }
+    lastSelectedPoint = preferred;
+
+    updatePointLabel(preferred, title);
+    focusOnPoint(preferred);
+    return preferred;
+}
+
+/* ===== Clic sur un point 3D ===== */
+function pickPoint(event) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
     raycaster.setFromCamera(mouse, camera);
     const intersects = raycaster.intersectObjects(clickableObjects);
-
-    if(!intersects.length) return;
+    if (!intersects.length) return;
 
     const selected = intersects[0].object;
+    const base = baseName(selected.name);
 
-    updatePointLabel(selected);
-
-    if(lastSelectedPoint)
-        lastSelectedPoint.material.color.setHex(lastSelectedPoint.originalColor);
-
-    selected.material.color.setHex(0xffff00);
-    lastSelectedPoint = selected;
-
-    focusOnPoint(selected);
-    // Redirection automatique si le nom se termine par "-r"
-    let pointName = selected.name.replace(/-r$/, '');
-
-    openSubMenu(pointName);
+    selectBase(base, selected);
+    openSubMenu(base);                        // le menu répondra avec focusPoint + titre
 }
 
 function focusOnPoint(object) {
@@ -232,20 +279,13 @@ function focusOnPoint(object) {
     const distance = 30;
 
     // Détection avant / arrière
-    let direction;
-
-    if (target.z > 0) {
-        // point devant → caméra devant
-        direction = new THREE.Vector3(0, 0, 1);
-    } else {
-        // point derrière → caméra derrière
-        direction = new THREE.Vector3(0, 0, -1);
-    }
-
+    const direction = new THREE.Vector3(0, 0, target.z > 0 ? 1 : -1);
     const newCameraPos = target.clone().add(direction.multiplyScalar(distance));
 
     const startPos = camera.position.clone();
     const startTarget = controls.target.clone();
+
+    if (moveAnimId) cancelAnimationFrame(moveAnimId);   // évite deux animations concurrentes
 
     let t = 0;
 
@@ -259,19 +299,29 @@ function focusOnPoint(object) {
         camera.lookAt(controls.target);
         controls.update();
 
-        if (t < 1) requestAnimationFrame(animateMove);
+        moveAnimId = (t < 1) ? requestAnimationFrame(animateMove) : null;
     }
 
     animateMove();
 }
 
-/* ==========Print Label ================= */ 
-function updatePointLabel(selected) {
+/* ==========Print Label ================= */
+// title = texte du menu (ex. "P1 – Mémoires émotionnelles lourdes") quand il est connu,
+// sinon on affiche le nom du point.
+function updatePointLabel(selected, title) {
     const label = document.getElementById("pointLabel");
-    label.innerHTML = `
-        <span class="point-name">${selected.name.replace(/-r$/, '').toUpperCase()}</span>
-        <span class="copyright">© bien-etre-geobiologie.fr</span>
-    `;
+    label.textContent = "";
+
+    const name = document.createElement("span");
+    name.className = "point-name";
+    name.textContent = title ? title : baseName(selected.name).toUpperCase();
+
+    const copy = document.createElement("span");
+    copy.className = "copyright";
+    copy.textContent = " © bien-etre-geobiologie.fr";
+
+    label.appendChild(name);
+    label.appendChild(copy);
 }
 
 /* ================= MENU ================= */
@@ -301,26 +351,20 @@ function render(){
 
 window.addEventListener("message", function(event){
 
-    if(event.data.type === "focusPoint"){
+    if (event.source !== window.parent) return;
+    if (!event.data || event.data.type !== "focusPoint") return;
 
-        const pointName = event.data.point;
+    const base = String(event.data.point || "").replace(/-r$/, '').toLowerCase();
+    const title = event.data.title || null;
 
-        const target = clickableObjects.find(obj => 
-            obj.name.replace(/-r$/, '').toLowerCase() === pointName.toLowerCase()
-        );
-
-        if(!target) return;
-
-        if(lastSelectedPoint)
-            lastSelectedPoint.material.color.setHex(lastSelectedPoint.originalColor);
-
-        target.material.color.setHex(0xffff00);
-        lastSelectedPoint = target;
-
-        updatePointLabel(target);
-        focusOnPoint(target);
+    // Déjà sélectionné (cas : clic 3D → menu → retour ici) : on met seulement
+    // le libellé à jour avec le texte du menu, sans relancer l'animation.
+    if (base === selectedBase && lastSelectedPoint) {
+        updatePointLabel(lastSelectedPoint, title);
+        return;
     }
 
+    selectBase(base, null, title);
 });
 
 /* ================= START ================= */
